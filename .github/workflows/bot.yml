@@ -2,84 +2,179 @@ name: Crypto News
 
 on:
   schedule:
-    - cron: '*/15 * * * *'
+    # Run every 15 minutes, offset from the busiest quarter-hour boundaries.
+    - cron: '7,22,37,52 * * * *'
+      timezone: 'Asia/Baku'
   workflow_dispatch:
+    inputs:
+      task:
+        description: 'Choose what the bot should do'
+        required: true
+        type: choice
+        default: news
+        options:
+          - news
+          - prices
+          - digest
+          - check-sources
+      dry_run:
+        description: 'Preview only; do not publish or update seen-state'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
-# جلوگیری از اجرای هم‌زمان دو Workflow (جلوگیری از پست تکراری یا تداخل گیت)
+# Never run two copies of this bot simultaneously: both may publish the same news
+# or overwrite each other's state files.
 concurrency:
-  group: cryptograph-bot
+  group: cryptograph-bot-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   run-bot:
+    name: Run CryptoGraph
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - name: Checkout repository
+        id: checkout
+        uses: actions/checkout@v7
         with:
-          python-version: '3.10'
+          fetch-depth: 0
+          persist-credentials: true
 
-      - name: Diagnose and Run Bot
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Validate bot source
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ ! -f bot.py ]]; then
+            echo '::error::bot.py was not found in the repository root.'
+            exit 1
+          fi
+          python -m py_compile bot.py
+          echo 'Python syntax check passed.'
+
+      - name: Run selected task
+        id: bot
+        shell: bash
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          MAX_AGE_MINUTES: "180"
-          PRICE_INTERVAL_HOURS: "6"
-          DIGEST_HOUR: "21"
-          DAILY_MAX: "15"
+          DIGEST_HOUR: '21'
+          DAILY_MAX: '15'
+          IMPORTANT_MIN_SCORE: '3'
+          MAX_PER_RUN: '2'
+          POST_DELAY: '60'
+          PYTHONUNBUFFERED: '1'
+          TASK: ${{ inputs.task || 'news' }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
         run: |
-          LOG="run.log"
-          : > "$LOG"
+          set -Eeuo pipefail
 
-          echo "=== SECRETS CHECK ===" | tee -a "$LOG"
-          echo "TOKEN exists: ${{ secrets.TELEGRAM_BOT_TOKEN != '' }}" | tee -a "$LOG"
-          echo "GEMINI exists: ${{ secrets.GEMINI_API_KEY != '' }}" | tee -a "$LOG"
-          echo "CHANNEL_ID raw: [$TELEGRAM_CHANNEL_ID]" | tee -a "$LOG"
-
-          # اگر یوزرنیم بدون @ گذاشتی، خودکار @ اضافه می‌کند
-          if [[ -n "$TELEGRAM_CHANNEL_ID" && "$TELEGRAM_CHANNEL_ID" != -* && "$TELEGRAM_CHANNEL_ID" != @* ]]; then
-            export TELEGRAM_CHANNEL_ID="@$TELEGRAM_CHANNEL_ID"
-            echo "Auto-fixed CHANNEL_ID to: $TELEGRAM_CHANNEL_ID" | tee -a "$LOG"
+          # Do not expose tokens or raw secret values in the log.
+          if [[ "$TASK" != 'check-sources' && "$DRY_RUN" != 'true' ]]; then
+            if [[ -z "${TELEGRAM_BOT_TOKEN:-}" ]]; then
+              echo '::error::Missing repository secret: TELEGRAM_BOT_TOKEN'
+              exit 1
+            fi
+            if [[ -z "${TELEGRAM_CHANNEL_ID:-}" ]]; then
+              echo '::error::Missing repository secret: TELEGRAM_CHANNEL_ID'
+              exit 1
+            fi
           fi
 
-          # در اجرای دستی، state خبر ریست می‌شود تا حتماً تست شود
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            echo "=== MANUAL RUN: RESETTING NEWS STATE ===" | tee -a "$LOG"
-            echo '{}' > seen.json
-            echo '[]' > seen_titles.json
-            echo '{}' > daily.json
-            # توجه: prices_state.json را عمداً ریست نمی‌کنیم تا پیام قیمت بی‌دلیل تکراری نشود
+          # Accept @channelname, channelname, and numeric Telegram chat IDs.
+          if [[ -n "${TELEGRAM_CHANNEL_ID:-}" ]]; then
+            if [[ "$TELEGRAM_CHANNEL_ID" =~ ^-?[0-9]+$ || "$TELEGRAM_CHANNEL_ID" == @* ]]; then
+              :
+            else
+              export TELEGRAM_CHANNEL_ID="@$TELEGRAM_CHANNEL_ID"
+            fi
           fi
 
-          echo "=== SOURCES CHECK ===" | tee -a "$LOG"
-          python bot.py --check-sources -v 2>&1 | tee -a "$LOG" || true
+          args=(python -u bot.py)
+          case "$TASK" in
+            news)
+              args+=(--once --limit 2 --newest-first -v)
+              ;;
+            prices)
+              args+=(--prices -v)
+              ;;
+            digest)
+              args+=(--digest -v)
+              ;;
+            check-sources)
+              args+=(--check-sources -v)
+              ;;
+            *)
+              echo "::error::Unsupported task: $TASK"
+              exit 2
+              ;;
+          esac
 
-          echo "=== RUN BOT ===" | tee -a "$LOG"
-          python bot.py --once --limit 2 -v 2>&1 | tee -a "$LOG" || true
+          if [[ "$DRY_RUN" == 'true' && "$TASK" != 'check-sources' ]]; then
+            args+=(--dry-run)
+          fi
 
-          echo "=== GITHUB SUMMARY ==="
-          echo '### Bot Run Log' >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          cat "$LOG" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          printf 'Starting task: %s | dry-run: %s\n' "$TASK" "$DRY_RUN"
+          "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/cryptograph-bot.log"
 
-      - name: Commit state
+      - name: Write run summary
+        if: always()
+        shell: bash
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          {
+            echo '## CryptoGraph run summary'
+            echo
+            echo "- Task: ${TASK:-news}"
+            echo "- Trigger: ${GITHUB_EVENT_NAME}"
+            echo
+            if [[ -f "$RUNNER_TEMP/cryptograph-bot.log" ]]; then
+              echo '<details><summary>Last 120 log lines</summary>'
+              echo
+              echo '```text'
+              tail -n 120 "$RUNNER_TEMP/cryptograph-bot.log"
+              echo '```'
+              echo '</details>'
+            else
+              echo 'No bot log was produced.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          TASK: ${{ inputs.task || 'news' }}
 
-          # ⚠️ prices_state.json اضافه شد تا زمان ارسال قیمت‌ها ذخیره بماند
-          git add seen.json seen_titles.json daily.json prices_state.json 2>/dev/null || true
+      # State is committed even if the bot step fails after publishing a message.
+      # This helps prevent the same message from being sent again on the next run.
+      - name: Persist bot state
+        if: always() && steps.checkout.outcome == 'success'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
 
-          if ! git diff --staged --quiet; then
-            git commit -m "chore: update state [skip ci]"
-            git pull --rebase origin main || true
-            git push || true
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+
+          for state_file in seen.json seen_titles.json daily.json; do
+            if [[ -f "$state_file" ]]; then
+              git add -- "$state_file"
+            fi
+          done
+
+          if git diff --cached --quiet; then
+            echo 'No state changes to commit.'
+            exit 0
           fi
+
+          git commit -m 'chore: persist CryptoGraph state [skip ci]'
+          git fetch origin "$GITHUB_REF_NAME"
+          git rebase "origin/$GITHUB_REF_NAME"
+          git push origin "HEAD:$GITHUB_REF_NAME"
