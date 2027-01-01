@@ -2,22 +2,117 @@ name: Crypto Prices
 
 on:
   schedule:
-    - cron: "30 6 * * *"
-    - cron: "30 12 * * *"
-    - cron: "30 17 * * *"
+    # Preserve the existing UTC execution times (06:30, 12:30, 17:30 UTC)
+    # while expressing them in the Baku timezone (UTC+4).
+    - cron: '30 10 * * *'
+      timezone: 'Asia/Baku'
+    - cron: '30 16 * * *'
+      timezone: 'Asia/Baku'
+    - cron: '30 21 * * *'
+      timezone: 'Asia/Baku'
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Preview the price message without publishing it'
+        required: false
+        type: boolean
+        default: true
+
+# This workflow only reads the repository; it does not commit state files.
+permissions:
+  contents: read
+
+# Prevent two price runs from publishing duplicate messages simultaneously.
+# This group is intentionally separate from the news workflow.
+concurrency:
+  group: cryptograph-prices-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   run-prices:
+    name: Publish Crypto Prices
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+    timeout-minutes: 15
 
-      - name: Send prices
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Validate bot source
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ ! -f bot.py ]]; then
+            echo '::error::bot.py was not found in the repository root.'
+            exit 1
+          fi
+          python -m py_compile bot.py
+          echo 'Python syntax check passed.'
+
+      - name: Send market prices
+        id: prices
+        shell: bash
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
-        run: python bot.py --prices
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          PYTHONUNBUFFERED: '1'
+        run: |
+          set -Eeuo pipefail
+
+          if [[ "$DRY_RUN" != 'true' ]]; then
+            if [[ -z "${TELEGRAM_BOT_TOKEN:-}" ]]; then
+              echo '::error::Missing repository secret: TELEGRAM_BOT_TOKEN'
+              exit 1
+            fi
+            if [[ -z "${TELEGRAM_CHANNEL_ID:-}" ]]; then
+              echo '::error::Missing repository secret: TELEGRAM_CHANNEL_ID'
+              exit 1
+            fi
+          fi
+
+          # Accept @channelname, channelname, or a numeric Telegram chat ID.
+          if [[ -n "${TELEGRAM_CHANNEL_ID:-}" ]]; then
+            if [[ "$TELEGRAM_CHANNEL_ID" =~ ^-?[0-9]+$ || "$TELEGRAM_CHANNEL_ID" == @* ]]; then
+              :
+            else
+              export TELEGRAM_CHANNEL_ID="@$TELEGRAM_CHANNEL_ID"
+            fi
+          fi
+
+          args=(python -u bot.py --prices -v)
+          if [[ "$DRY_RUN" == 'true' ]]; then
+            args+=(--dry-run)
+          fi
+
+          printf 'Starting price task | dry-run: %s\n' "$DRY_RUN"
+          "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/cryptograph-prices.log"
+
+      - name: Write run summary
+        if: always()
+        shell: bash
+        env:
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          {
+            echo '## CryptoGraph price run'
+            echo
+            echo "- Trigger: ${GITHUB_EVENT_NAME}"
+            echo "- Dry run: ${DRY_RUN}"
+            echo
+            if [[ -f "$RUNNER_TEMP/cryptograph-prices.log" ]]; then
+              echo '<details><summary>Last 100 log lines</summary>'
+              echo
+              echo '```text'
+              tail -n 100 "$RUNNER_TEMP/cryptograph-prices.log"
+              echo '```'
+              echo '</details>'
+            else
+              echo 'No price log was produced.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
